@@ -1,1 +1,100 @@
+name: Android APK derle
 
+on:
+  push:
+    branches: [main, master]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      # Proje GitHub'a zip olarak yuklendiyse (GitHub zip'leri kendisi acmaz) burada acilir.
+      - name: Repoda zip varsa ac
+        run: |
+          if [ -z "$(find . -name gradlew -not -path './.git/*' | head -1)" ]; then
+            # Birden fazla zip olabilir (ör. test sitesi): icinde gradlew olan zip'i sec.
+            Z=""
+            for f in ./*.zip ./*.ZIP; do
+              [ -f "$f" ] || continue
+              if unzip -l "$f" | grep -q 'gradlew$'; then Z="$f"; break; fi
+            done
+            if [ -n "$Z" ]; then
+              echo "Zip aciliyor: $Z"
+              mkdir -p _proje
+              unzip -q -o "$Z" -d _proje
+            else
+              echo "Icinde gradlew olan zip bulunamadi. Repo icerigi:"; ls -la
+            fi
+          fi
+
+      # gradlew repo kokunde, zip'ten acilan klasorde ya da bir alt klasorde olabilir.
+      - name: Proje klasorunu bul
+        id: proj
+        run: |
+          G=$(find . -name gradlew -not -path './.git/*' | head -1)
+          if [ -z "$G" ]; then
+            echo "HATA: gradlew bulunamadi. Repo icerigi:"; ls -la; exit 1
+          fi
+          D=$(dirname "$G")
+          echo "Proje klasoru: $D"
+          echo "dir=$D" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      # Android SDK, ubuntu-latest makinesinde hazir gelir (ANDROID_HOME ayarli, lisanslar kabul edilmis).
+      - name: Android SDK kontrol
+        run: |
+          echo "ANDROID_HOME=$ANDROID_HOME"
+          ls "$ANDROID_HOME/platforms" || true
+
+      - uses: gradle/actions/setup-gradle@v4
+
+      # :app derlenirken once :template (sablon APK) derlenir ve app/assets'e gomulur.
+      - name: Derleyici APK'sini derle
+        working-directory: ${{ steps.proj.outputs.dir }}
+        run: |
+          chmod +x gradlew
+          set -o pipefail
+          ./gradlew :app:assembleDebug -Pandroid.useAndroidX=true --no-daemon --console=plain 2>&1 | tee build.log
+
+      # Derleme basarisiz olursa asil hatayi kisa ve ayri bir adimda gosterir.
+      - name: HATA OZETI
+        if: failure()
+        working-directory: ${{ steps.proj.outputs.dir }}
+        run: |
+          echo "=============== HATA OZETI ==============="
+          [ -f build.log ] || { echo "build.log yok: Gradle'a hic gecilemedi, onceki adimin hatasina bakin."; exit 0; }
+          grep -n -E "error:|What went wrong|Execution failed|Could not|not found|Unresolved|FAILED" build.log | head -40 || true
+          echo "-------------- ilk 'What went wrong' blogu --------------"
+          grep -n -A12 "What went wrong" build.log | head -40 || true
+          # Ayni ozet, calistirma sayfasinin en ustunde de gorunur (adimi acmaya gerek yok).
+          {
+            echo "## Gradle hata ozeti"
+            echo '```'
+            grep -n -B1 -A14 "What went wrong" build.log | head -50 || true
+            echo "--- error: satirlari ---"
+            grep -n "error:" build.log | head -25 || true
+            echo "--- son 25 satir ---"
+            tail -25 build.log
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Derleme logunu sakla
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: derleme-logu
+          path: ${{ steps.proj.outputs.dir }}/build.log
+          if-no-files-found: ignore
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: APK-Derleyici
+          path: ${{ steps.proj.outputs.dir }}/app/build/outputs/apk/debug/*.apk
+          if-no-files-found: error
